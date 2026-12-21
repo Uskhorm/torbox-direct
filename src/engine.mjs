@@ -3,9 +3,8 @@ import {parseRequest,Catalog} from './catalog.mjs';
 import {MetadataSeed} from './seed.mjs';
 import {selectFile,TorBoxError} from './torbox.mjs';
 import {parsedStream,filterAndSort,formatter,parseRelease} from './format.mjs';
-import {HashDiscovery,normalizeTitle} from './discovery.mjs';
+import {HashDiscovery,normalizeTitle,parseReleaseName} from './discovery.mjs';
 import {BoundedCache,memoizeParser} from './cache.mjs';
-import {parseTorrentTitle} from '@viren070/parse-torrent-title';
 
 export function publicSources(index,{fetchImpl=fetch}={}){
   return {seed:new MetadataSeed(index,{fetchImpl}),discovery:new HashDiscovery(index,{fetchImpl})};
@@ -32,7 +31,6 @@ const delay=ms=>new Promise(resolve=>{const timer=setTimeout(resolve,Math.max(0,
 // Check the most likely winners first, so a deadline cuts the least useful hashes.
 const priority=row=>(row.mediaMatched?4:0)+(/2160p|\b4k\b|\buhd\b/i.test(row.title)?2:/1080p/i.test(row.title)?1:0);
 const sharedParseRelease=memoizeParser(parseRelease,{maxEntries:40000,maxWeight:48*1024*1024});
-const sharedParseCandidate=memoizeParser(parseTorrentTitle,{maxEntries:40000,maxWeight:32*1024*1024});
 
 export class DirectEngine {
   // libraryIndex holds this account's own TorBox items. Hosted mode gives every
@@ -46,7 +44,7 @@ export class DirectEngine {
     this.cache=new BoundedCache({maxEntries:256,maxWeight:24*1024*1024});this.inflight=new Map();
     // Release-name parses are pure and account-independent, so every engine shares them.
     this.parseTitle=sharedParseRelease;
-    this.parseCandidate=sharedParseCandidate;
+    this.parseCandidate=parseReleaseName;
     this.onSearch=onSearch;
   }
   sign(payload) {

@@ -5,7 +5,11 @@ import {normaliseTitle} from '../vendor/aiostreams-parser.mjs';
 const torzListings=new BoundedCache({maxEntries:512,maxWeight:48*1024*1024});
 const torzPending=new Map();
 const TORZ_TTL_MS=30*60000;
-const parsePublicTitle=memoizeParser(parseTorrentTitle,{maxEntries:4096,maxWeight:2*1024*1024});
+// One parse cache for every release-name check: discovery's title match and the
+// engine's season filter see the same names, so each is parsed once per instance.
+// Sized for a full Torz show listing; a smaller cache churned and re-parsed every search.
+export const parseReleaseName=memoizeParser(parseTorrentTitle,{maxEntries:60000,maxWeight:48*1024*1024});
+const parsePublicTitle=parseReleaseName;
 
 export const normalizeTitle=value=>String(value||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/&/g,' and ').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 export const canonicalTitle=value=>normaliseTitle(String(value||''));
