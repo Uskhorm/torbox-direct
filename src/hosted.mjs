@@ -18,6 +18,8 @@ const MAX_ENGINES=64;
 const MAX_BODY=8192;
 const CONFIGURE_LIMIT=10,CONFIGURE_WINDOW_MS=10*60000;
 const TOKEN=/^v1\.[A-Za-z0-9_-]{50,1600}$/;
+// Hosts expose the deployed commit; /health reports it so a deploy can be confirmed.
+const DEPLOYED_COMMIT=(process.env.RENDER_GIT_COMMIT||process.env.VERCEL_GIT_COMMIT_SHA||process.env.SOURCE_COMMIT||'').slice(0,7)||undefined;
 const SECURITY_HEADERS={'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cache-Control':'no-store'};
 const PAGE_CSP="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -126,7 +128,7 @@ export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,pub
       if(path==='/'&&req.method!=='POST'){res.writeHead(302,{...SECURITY_HEADERS,Location:'/configure'});res.end();return;}
       if(path==='/configure'&&req.method!=='POST')return send(200,configureHTML,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':PAGE_CSP,'X-Frame-Options':'DENY'});
       if(path==='/configure.js')return send(200,configureScript,{'Content-Type':'text/javascript; charset=utf-8'});
-      if(path==='/health')return send(200,{ok:true});
+      if(path==='/health')return send(200,{ok:true,commit:DEPLOYED_COMMIT});
       if(path==='/manifest.json')return send(200,manifest(null,baseUrl(req)),addonHeaders);
       if(['/logo.png','/logo.svg','/favicon.ico','/apple-touch-icon.png'].includes(path)){
         const type=path.endsWith('.ico')?'image/x-icon':path.endsWith('.png')?'image/png':'image/svg+xml';
