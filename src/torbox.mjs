@@ -145,7 +145,7 @@ export class TorBox {
   }
 
   async listOwned({ fresh = false } = {}) {
-    if (!fresh && this.owned && Date.now() - this.ownedAt < 60000) return this.owned;
+    if (!fresh && this.owned && Date.now() - this.ownedAt < 5*60000) return this.owned;
     const items = [];
     for (let offset = 0; ; offset += 1000) {
       const page = await this.request('/torrents/mylist', { query: { limit: 1000, offset, bypass_cache: fresh } });

@@ -1,4 +1,5 @@
 import {existsSync,readFileSync} from 'node:fs';
+import {createHash,timingSafeEqual} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -21,6 +22,12 @@ const TOKEN=/^v1\.[A-Za-z0-9_-]{50,1600}$/;
 // Hosts expose the deployed commit; /health reports it so a deploy can be confirmed.
 const DEPLOYED_COMMIT=(process.env.RENDER_GIT_COMMIT||process.env.VERCEL_GIT_COMMIT_SHA||process.env.SOURCE_COMMIT||'').slice(0,7)||undefined;
 const VERSION=JSON.parse(readFileSync(join(ROOT,'package.json'),'utf8')).version;
+// Vercel's CDN answers a repeat of the same URL without running the function, which is
+// what keeps a Hobby plan inside its Active CPU allowance. Every addon URL carries the
+// user's private token, so a cached entry is only ever served back to that same link.
+// Cacheable responses replace no-store with max-age=0: the CDN refuses to cache no-store.
+const cdn=seconds=>({'Cache-Control':'max-age=0','Vercel-CDN-Cache-Control':`max-age=${seconds}`,'CDN-Cache-Control':`max-age=${seconds}`});
+const SEARCH_CACHE_S=600,PARTIAL_SEARCH_CACHE_S=20,EMPTY_SEARCH_CACHE_S=60,PLAYBACK_CACHE_S=600,STATIC_CACHE_S=86400;
 const SECURITY_HEADERS={'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cache-Control':'no-store'};
 const PAGE_CSP="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -64,7 +71,15 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');
 }
 
-export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,publicBaseUrl=process.env.PUBLIC_BASE_URL,fetchImpl=fetch,userData}={}) {
+// Optional: with TORBOX_DIRECT_ACCESS_CODE set, only people who know it can create
+// install links, so strangers cannot spend this instance's compute. Links created
+// before it was set keep working until TORBOX_DIRECT_SECRET is rotated.
+const sameCode=(given,expected)=>{
+  const a=createHash('sha256').update(String(given??'')).digest(),b=createHash('sha256').update(expected).digest();
+  return timingSafeEqual(a,b);
+};
+
+export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,publicBaseUrl=process.env.PUBLIC_BASE_URL,accessCode=process.env.TORBOX_DIRECT_ACCESS_CODE,fetchImpl=fetch,userData}={}) {
   let cipher,index,preferences,sources;
   const engines=new Map();
   const ready=()=>{
@@ -127,13 +142,13 @@ export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,pub
       if(!['GET','HEAD','POST'].includes(req.method))return send(405,{error:{code:'METHOD_NOT_ALLOWED'}});
 
       if(path==='/'&&req.method!=='POST'){res.writeHead(302,{...SECURITY_HEADERS,Location:'/configure'});res.end();return;}
-      if(path==='/configure'&&req.method!=='POST')return send(200,configureHTML,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':PAGE_CSP,'X-Frame-Options':'DENY'});
-      if(path==='/configure.js')return send(200,configureScript,{'Content-Type':'text/javascript; charset=utf-8'});
+      if(path==='/configure'&&req.method!=='POST')return send(200,configureHTML,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':PAGE_CSP,'X-Frame-Options':'DENY',...cdn(STATIC_CACHE_S)});
+      if(path==='/configure.js')return send(200,configureScript,{'Content-Type':'text/javascript; charset=utf-8',...cdn(STATIC_CACHE_S)});
       if(path==='/health')return send(200,{ok:true,version:VERSION,commit:DEPLOYED_COMMIT});
-      if(path==='/manifest.json')return send(200,manifest(null,baseUrl(req)),addonHeaders);
+      if(path==='/manifest.json')return send(200,manifest(null,baseUrl(req)),{...addonHeaders,...cdn(STATIC_CACHE_S)});
       if(['/logo.png','/logo.svg','/favicon.ico','/apple-touch-icon.png'].includes(path)){
         const type=path.endsWith('.ico')?'image/x-icon':path.endsWith('.png')?'image/png':'image/svg+xml';
-        res.writeHead(200,{...SECURITY_HEADERS,...addonHeaders,'Content-Type':type,'Cache-Control':'public, max-age=86400'});
+        res.writeHead(200,{...SECURITY_HEADERS,...addonHeaders,'Content-Type':type,'Cache-Control':'public, max-age=86400','Vercel-CDN-Cache-Control':`max-age=${STATIC_CACHE_S}`});
         res.end(req.method==='HEAD'?undefined:readFileSync(join(ROOT,'deployment',path.slice(1))));return;
       }
       if(path==='/source.zip') {
@@ -150,6 +165,7 @@ export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,pub
         if(throttled(req))throw new ConfigurationError('TOO_MANY_ATTEMPTS','Too many attempts. Wait a few minutes and try again.',429);
         let input;
         try{input=await readJson(req);}catch(error){if(error instanceof ConfigurationError)throw error;throw new ConfigurationError('INVALID_REQUEST','Could not read the form. Try again.');}
+        if(accessCode&&!sameCode(input?.accessCode,accessCode))throw new ConfigurationError('ACCESS_CODE_REQUIRED','This instance is private. Enter the access code you were given.',403);
         const token=cipher.seal(input);
         const config=cipher.open(token);
         // Prove the key works before handing out a link. The key is not logged or kept.
@@ -168,18 +184,22 @@ export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,pub
       const [,token,rest]=match;
       const config=cipher.open(token);
       if(rest==='configure'){res.writeHead(302,{...SECURITY_HEADERS,Location:'/configure'});res.end();return;}
-      if(rest==='manifest.json')return send(200,manifest(config,baseUrl(req)),addonHeaders);
+      if(rest==='manifest.json')return send(200,manifest(config,baseUrl(req)),{...addonHeaders,...cdn(STATIC_CACHE_S)});
+      // Players also ask for types this addon never serves (tv, channel, iptv...): answer
+      // without building an engine, and let the CDN keep the answer.
+      if(/^stream\/[^/]+\/[^/]+\.json$/.test(rest)&&!/^stream\/(movie|series|anime)\//.test(rest))return send(200,{streams:[]},{...addonHeaders,...cdn(STATIC_CACHE_S)});
       const stream=rest.match(/^stream\/(movie|series|anime)\/([^/]+)\.json$/);
       if(stream) {
         const engine=engineFor(config);engine.activeRequests=(engine.activeRequests||0)+1;
         try {
           const result=await engine.search(stream[1],decodeURIComponent(stream[2]),`${baseUrl(req)}/${token}`);
           console.log(JSON.stringify({event:'search',type:stream[1],...result.metrics}));
-          return send(200,{streams:result.streams},{...addonHeaders,'Server-Timing':`total;dur=${result.metrics.totalMs}, torbox;dur=${result.metrics.torboxMs}`});
+          const ttl=!result.streams.length?EMPTY_SEARCH_CACHE_S:result.metrics.partial?PARTIAL_SEARCH_CACHE_S:SEARCH_CACHE_S;
+          return send(200,{streams:result.streams},{...addonHeaders,...cdn(ttl),'Server-Timing':`total;dur=${result.metrics.totalMs}, torbox;dur=${result.metrics.torboxMs}`});
         } catch(error) {
           console.log(JSON.stringify({event:'search-error',code:error.code||'INTERNAL_ERROR'}));
           // An unsupported ID is a normal "no streams" answer, not an addon failure.
-          if(error.code==='UNSUPPORTED_ID')return send(200,{streams:[]},addonHeaders);
+          if(error.code==='UNSUPPORTED_ID')return send(200,{streams:[]},{...addonHeaders,...cdn(STATIC_CACHE_S)});
           return send(error.status||502,{streams:[],error:{code:error.code||'REQUEST_FAILED',message:error.code?error.message:'Request failed'}},addonHeaders);
         }finally{engine.activeRequests--;}
       }
@@ -191,7 +211,9 @@ export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,pub
           if(req.method==='HEAD'){engine.verify(play[1]);res.writeHead(204,{...SECURITY_HEADERS,...addonHeaders});res.end();return;}
           const target=await engine.playback(play[1]);
           console.log(JSON.stringify({event:'playback'}));
-          res.writeHead(307,{...SECURITY_HEADERS,...addonHeaders,Location:target.url});res.end();return;
+          // Players re-request the same link on start, seek and retry; the CDN answers those
+          // repeats. Playback links are signed per user and the target CDN link outlives this.
+          res.writeHead(307,{...SECURITY_HEADERS,...addonHeaders,...cdn(PLAYBACK_CACHE_S),Location:target.url});res.end();return;
         }finally{engine.activeRequests--;}
       }
       return send(404,{error:{code:'NOT_FOUND'}},addonHeaders);

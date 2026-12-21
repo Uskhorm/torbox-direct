@@ -116,3 +116,31 @@ test('configuration validates origin, body size, JSON type and bounds repeated a
     assert.equal((await post('{}')).status,429);
   }finally{server.close();await once(server,'close');}
 });
+
+test('hosted addon: access code gates new links, and repeatable answers are CDN-cacheable',async()=>{
+  const calls=[];
+  const userData=JSON.parse(readFileSync(new URL('../deployment/preferences.json',import.meta.url),'utf8'));
+  const log=console.log;console.log=()=>{};
+  const server=createServer(createHostedHandler({secret:randomBytes(32).toString('base64url'),accessCode:'let-me-in',fetchImpl:upstream(calls),userData}));
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const base=`http://127.0.0.1:${server.address().port}`;
+  const configure=body=>fetch(base+'/api/configure',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  try{
+    const denied=await configure({apiKey:KEY_A});assert.equal(denied.status,403);assert.equal((await denied.json()).error.code,'ACCESS_CODE_REQUIRED');
+    assert.equal((await configure({apiKey:KEY_A,accessCode:'wrong'})).status,403);
+    assert.ok(!calls.some(c=>c.host==='api.torbox.app'),'no TorBox call before the code is accepted');
+    const link=(await (await configure({apiKey:KEY_A,accessCode:'let-me-in'})).json()).manifestUrl;
+    assert.ok(!link.includes('let-me-in'));
+    const root=link.replace(/\/manifest\.json$/,'');
+    const stream=await fetch(root+'/stream/movie/tt123.json');
+    assert.equal(stream.status,200);assert.ok((await stream.json()).streams.length>0);
+    assert.equal(stream.headers.get('vercel-cdn-cache-control'),'max-age=600');
+    assert.ok(!/no-store|private/.test(stream.headers.get('cache-control')),'the CDN refuses to cache no-store');
+    const before=calls.length;
+    const tv=await fetch(root+'/stream/tv/some-channel.json');
+    assert.deepEqual(await tv.json(),{streams:[]});assert.match(tv.headers.get('vercel-cdn-cache-control'),/max-age=86400/);
+    assert.equal(calls.length,before,'unsupported types do no upstream work');
+    const failed=await fetch(root+'/play/not-a-valid-token',{redirect:'manual'});
+    assert.ok(failed.status>=400);assert.equal(failed.headers.get('vercel-cdn-cache-control'),null,'errors are never CDN-cached');
+  }finally{console.log=log;server.close();await once(server,'close');}
+});

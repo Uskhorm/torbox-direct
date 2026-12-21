@@ -6,7 +6,7 @@
   ],
   "functions": {
     "api/addon.mjs": {
-      "maxDuration": 60,
+      "maxDuration": 30,
       "includeFiles": "deployment/**"
     }
   },

@@ -5,7 +5,7 @@ const submit=document.querySelector('#generate');
 form.addEventListener('submit',async event=>{
   event.preventDefault();submit.disabled=true;output.hidden=true;manifest.value='';status.textContent='Checking your key…';
   try{
-    const response=await fetch('/api/configure',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({apiKey:form.elements.apiKey.value.trim(),tmdbKey:form.elements.tmdbKey.value.trim()})});
+    const response=await fetch('/api/configure',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({apiKey:form.elements.apiKey.value.trim(),tmdbKey:form.elements.tmdbKey.value.trim(),accessCode:form.elements.accessCode.value.trim()})});
     const data=await response.json();
     if(!response.ok)throw new Error(data.error?.message||'Could not create your link. Try again.');
     form.reset();manifest.value=data.manifestUrl;output.hidden=false;status.textContent='Your private link is ready.';
@@ -28,6 +28,7 @@ export const configureHTML=`<!doctype html>
 <img src="/logo.png" alt="TorBox Direct" width="76" height="76" style="display:block;margin-bottom:24px;border-radius:18px"><div class="eyebrow">Nuvio & Stremio addon</div><h1>TorBox Direct</h1><p>Your cached streams. Your own TorBox account.</p>
 <div class="tags"><span>Cached only</span><span>4K · Dolby Vision · IMAX preferred</span><span>Your stream card style</span></div>
 <form autocomplete="off"><label for="apiKey">TorBox API key</label><input id="apiKey" name="apiKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" minlength="16" maxlength="256" required placeholder="Enter your own API key"><small>Find it in your <a href="https://torbox.app/settings" target="_blank" rel="noreferrer">TorBox settings</a>.</small>
+<label for="accessCode">Access code</label><input id="accessCode" name="accessCode" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="256"><small>Only needed if whoever runs this instance gave you one.</small>
 <details><summary>Optional: TMDB key for additional ID mapping coverage</summary><label for="tmdbKey">TMDB API key</label><input id="tmdbKey" name="tmdbKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" minlength="16" maxlength="256"><small>Public ID mapping works without this; your key can improve coverage for unmapped TMDB IDs.</small></details>
 <button id="generate" type="submit">Generate private manifest URL</button></form>
 <div id="status" role="status" aria-live="polite"></div>

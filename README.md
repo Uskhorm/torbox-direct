@@ -66,7 +66,7 @@ npm run prepare:hosted                           # builds deployment/source.zip 
 vercel deploy --prod
 ```
 
-`vercel.json` routes every path to `api/addon.mjs`. Optionally set `PUBLIC_BASE_URL` to pin the domain used in generated links. `TORBOX_DIRECT_SOFT_DEADLINE_MS` (default 2500) sets how long a search may take once cached streams are found; `TORBOX_DIRECT_HARD_DEADLINE_MS` (default 9000) caps the wait when none are found yet.
+`vercel.json` routes every path to `api/addon.mjs`. Optionally set `PUBLIC_BASE_URL` to pin the domain used in generated links. `TORBOX_DIRECT_SOFT_DEADLINE_MS` (default 2500) sets how long a search may take once cached streams are found; `TORBOX_DIRECT_HARD_DEADLINE_MS` (default 9000) caps the wait when none are found yet. Set `TORBOX_DIRECT_ACCESS_CODE` to make an instance private: the configure page then only creates links for people who enter that code. Rotate `TORBOX_DIRECT_SECRET` at the same time to invalidate links made before.
 
 ### Preferences
 

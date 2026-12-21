@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2
+
+Cut Vercel compute for Hobby-plan hosting (measured against a real account):
+
+- Mark repeatable answers CDN-cacheable (`Vercel-CDN-Cache-Control`): searches for 10 minutes (20 s when partial, 60 s when empty), playback redirects for 10 minutes, manifests, configure page and icons for a day. Every addon URL carries the user's private token, so an entry is only served back to that link. Errors are never cached.
+- Answer stream requests for types this addon never serves (tv, channel, iptv...) without building an engine.
+- Query Knaben only when the Torz listing fails or returns fewer than 40 releases. It was the costliest source per search and added under 1% of cached releases.
+- Refresh each account's TorBox library every 5 minutes instead of every minute.
+- Lower the function's maximum duration to 30 seconds.
+- Add optional `TORBOX_DIRECT_ACCESS_CODE` so only people with the code can create links.
+
 ## 0.4.1
 
 - Check TorBox as each discovery source answers instead of after the slowest one, sending only new hashes, ID-verified and 4K releases first.

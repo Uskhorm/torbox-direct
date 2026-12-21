@@ -44,3 +44,19 @@ test('independent discovery validates titles and keeps unverified title matches 
   const before=calls.length;await discovery.candidates(request,{title:'Example',year:2026});assert.equal(calls.length,before);
  }finally{index.close();}
 });
+
+test('Knaben is only asked when the Torz listing comes back thin',async()=>{
+ // Each case uses its own ID: Torz listings are cached per ID across instances.
+ const run=async(torzItems,imdb)=>{
+  const meta={title:'Example',year:2026,imdb},request={type:'movie',key:'movie:'+imdb};
+  const index=new ReleaseIndex(),hosts=[];
+  const discovery=new HashDiscovery(index,{fetchImpl:async url=>{
+   const host=new URL(url).hostname;hosts.push(host);
+   if(host==='api.knaben.org')return new Response(JSON.stringify({hits:[]}));
+   return new Response(JSON.stringify({channel:{items:torzItems.map(n=>({title:`Example.2026.2160p.WEB-DL-G${n}`,guid:n.toString(16).padStart(40,'0'),attr:[{'@attributes':{name:'imdb',value:imdb.slice(2)}}]}))}}));
+  }});
+  try{await discovery.load(request,meta,'hash-index:test');return hosts;}finally{index.close();}
+ };
+ assert.ok(!(await run(Array.from({length:60},(_,n)=>n+1),'tt7654321')).includes('api.knaben.org'),'a full Torz listing skips Knaben');
+ assert.ok((await run([1,2,3],'tt7654322')).includes('api.knaben.org'),'a thin Torz listing falls back to Knaben');
+});

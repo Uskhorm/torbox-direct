@@ -19,6 +19,7 @@ const RESULT_TTL_MS=10*60000;
 // A partial answer (deadline hit) is cached briefly: the unfinished checks keep running
 // and warm the availability cache, so reopening the list a moment later is complete.
 const PARTIAL_TTL_MS=20000;
+const LIBRARY_TTL_MS=5*60000;
 // Answer once something cached is found and this much time has passed; slow sources
 // and TorBox chunks still in flight finish in the background. With nothing found yet,
 // keep waiting up to the hard limit rather than answer empty.
@@ -160,7 +161,8 @@ export class DirectEngine {
     return {streams,metrics:{totalMs:Math.round(performance.now()-start),catalogMs:Math.round(catalogMs),indexMs:Math.round(indexMs),torboxMs:Math.round(torboxMs),cache:source,hashIndex:state.discovery==='fulfilled'?discoveryValue.source:state.discovery==='pending'?'pending':'unavailable',candidates:rows.length,cached:cached.size,matched:matched.length,returned:streams.length,...(partial?{partial:outcome}:{})}};
   }
   async refreshLibrary() {
-    if(this.libraryAt&&Date.now()-this.libraryAt<60000)return;
+    // The whole library listing is fetched and indexed per refresh: keep it for 5 minutes.
+    if(this.libraryAt&&Date.now()-this.libraryAt<LIBRARY_TTL_MS)return;
     if(this.libraryPending)return this.libraryPending;
     this.libraryPending=this.torbox.listOwned().then(items=>{
       this.ownedHashes=new Set(items.map(x=>x.hash?.toLowerCase()).filter(Boolean));
