@@ -7,6 +7,12 @@ const HASH = /^[a-f0-9]{40}$/i;
 // (often multi-megabyte) file listings are skipped for torrents seen before.
 const torrentFiles=new BoundedCache({maxEntries:20000,maxWeight:64*1024*1024});
 const FILE_LIST_TTL_MS=24*3600000;
+// Playback always rechecks availability, so search-time answers can be reused across
+// episodes of the same show: season packs are the bulk of every episode's candidates.
+const AVAILABLE_TTL_MS=15*60000,UNAVAILABLE_TTL_MS=10*60000;
+// Small chunks run in parallel: one multi-thousand-hash request with file lists is
+// TorBox's slowest path. Six in flight stays well inside its 300 requests/minute.
+const CHECK_BATCH=250,CHECK_CONCURRENCY=6;
 const fileListWeight=item=>512+(item.files||[]).reduce((sum,file)=>sum+256+2*((file.name||'').length+(file.short_name||'').length),0);
 
 export class TorBoxError extends Error {
@@ -26,8 +32,8 @@ export class TorBox {
     this.owned = null;
     this.ownedAt = 0;
     this.inflight = new Map();
-    this.availability=new BoundedCache({maxEntries:2048,maxWeight:3*1024*1024});
-    this.negativeAvailability=new BoundedCache({maxEntries:8192,maxWeight:512*1024});
+    this.availability=new BoundedCache({maxEntries:8192,maxWeight:12*1024*1024});
+    this.negativeAvailability=new BoundedCache({maxEntries:65536,maxWeight:4*1024*1024});
     this.availabilityPending=new Map();
   }
 
@@ -59,66 +65,68 @@ export class TorBox {
 
   async account() { return this.request('/user/me', { query: { settings: false } }); }
 
-  async checkCached(hashes,{fresh=false}={}) {
+  // onFound(hash,item) fires as each chunk answers, so a caller can use early results
+  // while slower chunks are still in flight. The returned map is the complete answer.
+  async checkCached(hashes,{fresh=false,onFound}={}) {
     hashes = [...new Set(hashes.map(h => String(h).toLowerCase()))];
     if (hashes.some(h => !HASH.test(h))) throw new TorBoxError('BAD_HASH', 'Invalid torrent hash', 400);
     const found=new Map(),missing=[],waiting=[];
     for(const hash of hashes){
       const hit=fresh?undefined:this.availability.get(hash)??this.negativeAvailability.get(hash);
-      if(hit!==undefined){if(hit)found.set(hash,hit);continue;}
+      if(hit!==undefined){if(hit){found.set(hash,hit);onFound?.(hash,hit);}continue;}
       const pending=fresh?undefined:this.availabilityPending.get(hash);
       if(pending)waiting.push({hash,pending});else missing.push(hash);
     }
     if(missing.length){
-      const batch=this._requestCached(missing).then(({found,checked})=>{
-        for(const hash of checked){
-          const item=found.get(hash)||null;
-          const weight=item?512+(item.files||[]).reduce((sum,file)=>sum+256+2*((file.name||'').length+(file.short_name||'').length),0):64;
-          if(item){this.availability.set(hash,item,{ttl:45000,weight});this.negativeAvailability.delete(hash);}
-          else{this.availability.delete(hash);this.negativeAvailability.set(hash,null,{ttl:8000,weight});}
-        }
-        return found;
-      });
-      for(const hash of missing){
-        const pending=batch.then(result=>result.get(hash));
+      const deferred=new Map(missing.map(hash=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return [hash,{promise,resolve,reject}];}));
+      for(const [hash,{promise}] of deferred){
         if(!fresh){
-          this.availabilityPending.set(hash,pending);
-          const clear=()=>{if(this.availabilityPending.get(hash)===pending)this.availabilityPending.delete(hash);};
-          pending.then(clear,clear);
+          this.availabilityPending.set(hash,promise);
+          const clear=()=>{if(this.availabilityPending.get(hash)===promise)this.availabilityPending.delete(hash);};
+          promise.then(clear,clear);
         }
-        waiting.push({hash,pending});
+        waiting.push({hash,pending:promise});
       }
+      this._requestCached(missing,(chunk,result)=>{
+        for(const hash of chunk){
+          const item=result.get(hash)||null;
+          if(item){this.availability.set(hash,item,{ttl:AVAILABLE_TTL_MS,weight:fileListWeight(item)});this.negativeAvailability.delete(hash);}
+          else{this.availability.delete(hash);this.negativeAvailability.set(hash,null,{ttl:UNAVAILABLE_TTL_MS,weight:64});}
+          deferred.get(hash).resolve(item);
+        }
+      }).then(failure=>failure||new TorBoxError('TORBOX_ERROR','TorBox did not answer for every hash'),error=>error)
+        // Settling twice is a no-op, so this only rejects hashes whose chunk failed.
+        .then(error=>{for(const {reject} of deferred.values())reject(error);});
     }
-    const results=await Promise.allSettled(waiting.map(async({hash,pending})=>({hash,item:await pending})));
+    const results=await Promise.allSettled(waiting.map(async({hash,pending})=>{
+      const item=await pending;
+      if(item){found.set(hash,item);onFound?.(hash,item);}
+    }));
     let failure,succeeded=hashes.length-waiting.length;
     for(const result of results){
-      if(result.status==='fulfilled'){succeeded++;if(result.value.item)found.set(result.value.hash,result.value.item);}
+      if(result.status==='fulfilled')succeeded++;
       else{if(['BAD_TOKEN','AUTH_ERROR','NO_AUTH'].includes(result.reason.code))throw result.reason;failure=result.reason;}
     }
     if(failure&&!succeeded)throw failure;
     return found;
   }
 
-  async _requestCached(hashes) {
-    const found = new Map();
-    const checked=new Set();
-    // TorBox's POST endpoint supports large hash arrays. Batch size is a
-    // transport boundary, never a candidate cap; every hash is checked.
-    const batchSize=4096;
+  // Calls onChunk(hashes,found) per answered chunk; resolves to the last chunk failure, if any.
+  async _requestCached(hashes,onChunk) {
+    // Batch size is a transport boundary, never a candidate cap; every hash is checked.
     const chunks=[];
     const known=hashes.filter(hash=>torrentFiles.get(hash)),unknown=hashes.filter(hash=>!torrentFiles.get(hash));
+    // File lists are only fetched for torrents never seen before; known ones ask for availability alone.
     for(const [group,listFiles] of [[unknown,true],[known,false]])
-      for(let offset=0;offset<group.length;offset+=batchSize)chunks.push({hashes:group.slice(offset,offset+batchSize),listFiles});
-    let succeeded=0,failure;
-    for(let offset=0;offset<chunks.length;offset+=2){
-      const results=await Promise.allSettled(chunks.slice(offset,offset+2).map(async({hashes:chunk,listFiles})=>({chunk,listFiles,data:await this.request('/torrents/checkcached',{method:'POST',body:{hashes:chunk},query:{format:'object',list_files:listFiles},timeoutMs:12000})})));
-      for(const result of results){
-        if(result.status==='rejected'){
-          if(['BAD_TOKEN','AUTH_ERROR','NO_AUTH'].includes(result.reason.code))throw result.reason;
-          failure=result.reason;continue;
-        }
-        succeeded++;const {chunk,listFiles,data}=result.value;for(const hash of chunk)checked.add(hash);
-        const requested=new Set(chunk);
+      for(let offset=0;offset<group.length;offset+=CHECK_BATCH)chunks.push({hashes:group.slice(offset,offset+CHECK_BATCH),listFiles});
+    let failure,auth,next=0;
+    const worker=async()=>{
+      while(next<chunks.length&&!auth){
+        const {hashes:chunk,listFiles}=chunks[next++];
+        let data;
+        try{data=await this.request('/torrents/checkcached',{method:'POST',body:{hashes:chunk},query:{format:'object',list_files:listFiles},timeoutMs:12000});}
+        catch(error){if(['BAD_TOKEN','AUTH_ERROR','NO_AUTH'].includes(error.code))auth=error;failure=error;continue;}
+        const found=new Map(),requested=new Set(chunk);
         for (const [key, item] of Object.entries(data || {})) {
           const hash = (item?.hash || key).toLowerCase();
           if (!requested.has(hash) || !item || typeof item !== 'object') continue;
@@ -128,10 +136,12 @@ export class TorBox {
             const listed=torrentFiles.get(hash);if(listed)found.set(hash,listed);
           }
         }
+        onChunk(chunk,found);
       }
-    }
-    if(failure&&!succeeded)throw failure;
-    return {found,checked};
+    };
+    await Promise.all(Array.from({length:Math.min(CHECK_CONCURRENCY,chunks.length)},worker));
+    if(auth)throw auth;
+    return failure;
   }
 
   async listOwned({ fresh = false } = {}) {
