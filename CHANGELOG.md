@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 - Check TorBox as each discovery source answers instead of after the slowest one, sending only new hashes, ID-verified and 4K releases first.
 - Split cache checks into 250-hash chunks, six in flight, and use each chunk's answer as it lands instead of one multi-thousand-hash request.
 - Answer at a soft deadline (2.5 s) once cached streams are found, waiting up to 9 s only when nothing is found yet. Unfinished checks complete in the background and a partial answer is cached for 20 s, so reopening the list is complete. Tune with `TORBOX_DIRECT_SOFT_DEADLINE_MS` / `TORBOX_DIRECT_HARD_DEADLINE_MS`.
 - Keep search-time availability for 15 minutes (cached) and 10 minutes (not cached), so the next episode reuses the season-pack checks. Playback still rechecks fresh.
+- `/health` reports the running version (and commit, where the host exposes it).
 - Add `scripts/profile-live.mjs`: live discovery with a simulated TorBox, to see where a search spends its time.
 
 ## 0.4.0
