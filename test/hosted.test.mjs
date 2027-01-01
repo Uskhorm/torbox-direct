@@ -84,7 +84,13 @@ test('hosted addon: blank page, per-account encrypted links, isolated libraries,
 
     const tokenA=streamsA[0].url.split('/play/')[1];
     const beforeProbe=calls.length;
-    assert.equal((await fetch(baseA+'/play/'+tokenA,{method:'HEAD',redirect:'manual'})).status,204);
+    const probe=await fetch(baseA+'/play/'+tokenA,{method:'HEAD',redirect:'manual',headers:{Origin:'https://web.nuvio.tv'}});
+    assert.equal(probe.status,200);
+    assert.equal(probe.headers.get('content-length'),String(streamsA[0].behaviorHints.videoSize));
+    assert.equal(probe.headers.get('content-type'),'video/x-matroska');
+    assert.equal(probe.headers.get('accept-ranges'),'bytes');
+    assert.equal(probe.headers.get('access-control-allow-origin'),'*');
+    assert.equal(await probe.text(),'');
     assert.equal(calls.length,beforeProbe,'HEAD playback probes perform no upstream work');
     const linkA2=(await (await configure(KEY_A)).json()).manifestUrl;
     const streamsA2=(await (await fetch(linkA2.replace('/manifest.json','')+'/stream/movie/tt123.json')).json()).streams;

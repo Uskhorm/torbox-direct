@@ -1,7 +1,7 @@
 import {existsSync,readFileSync} from 'node:fs';
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {extname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {TorBox} from './torbox.mjs';
 import {ReleaseIndex} from './index.mjs';
@@ -29,6 +29,7 @@ const VERSION=JSON.parse(readFileSync(join(ROOT,'package.json'),'utf8')).version
 const cdn=seconds=>({'Cache-Control':'max-age=0','Vercel-CDN-Cache-Control':`max-age=${seconds}`,'CDN-Cache-Control':`max-age=${seconds}`});
 const SEARCH_CACHE_S=600,PARTIAL_SEARCH_CACHE_S=20,EMPTY_SEARCH_CACHE_S=60,PLAYBACK_CACHE_S=600,STATIC_CACHE_S=86400;
 const SECURITY_HEADERS={'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cache-Control':'no-store'};
+const VIDEO_TYPES=new Map([['.mkv','video/x-matroska'],['.mp4','video/mp4'],['.m4v','video/mp4'],['.mov','video/quicktime'],['.webm','video/webm']]);
 const PAGE_CSP="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 export function manifest(config,baseUrl) {
@@ -207,8 +208,19 @@ export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,pub
       if(play&&(req.method==='GET'||req.method==='HEAD')) {
         const engine=engineFor(config);engine.activeRequests=(engine.activeRequests||0)+1;
         try{
-          // A player probe must not mutate the account or create a download link.
-          if(req.method==='HEAD'){engine.verify(play[1]);res.writeHead(204,{...SECURITY_HEADERS,...addonHeaders});res.end();return;}
+          // Browser players use HEAD to discover the file size before reading byte ranges.
+          // Use the signed selection so probing never contacts TorBox or adds an item.
+          if(req.method==='HEAD'){
+            const selected=engine.verify(play[1]);
+            const size=Number(selected.s);
+            const headers={...SECURITY_HEADERS,...addonHeaders};
+            if(Number.isSafeInteger(size)&&size>0){
+              headers['Content-Length']=size;
+              headers['Accept-Ranges']='bytes';
+              headers['Content-Type']=VIDEO_TYPES.get(extname(String(selected.n||'')).toLowerCase())||'application/octet-stream';
+            }
+            res.writeHead(headers['Content-Length']?200:204,headers);res.end();return;
+          }
           const target=await engine.playback(play[1]);
           console.log(JSON.stringify({event:'playback'}));
           // Players re-request the same link on start, seek and retry; the CDN answers those
