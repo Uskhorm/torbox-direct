@@ -2,6 +2,7 @@ import {readFileSync} from 'node:fs';
 
 let animeRows;
 let animeById,animeImdb;
+const ALIAS_REGIONS=new Set(['US','GB','CA','AU','NZ','IE','RU','BR','PT','JP','FR','DE','ES','IT','TR']);
 function animeMappings(){
   if(animeById)return;
   animeRows=JSON.parse(readFileSync(new URL('../deployment/anime-ids.json',import.meta.url),'utf8'));
@@ -42,7 +43,7 @@ export class Catalog {
     return {type,id:row.imdb[0],season,episode,anime:true,key:`${type}:${row.imdb[0]}${type==='series'?`:${season}:${episode}`:''}`};
   }
   async metadata(request) {
-    const key=`catalog:v4:${this.tmdbKey?'enriched':'basic'}:${request.type}:${request.id}`;
+    const key=`catalog:${this.tmdbKey?'v5:enriched':'v4:basic'}:${request.type}:${request.id}`;
     const cached=this.index.getMetadata(key);
     if (cached && Date.now()-cached.cachedAt<7*86400000) return cached;
     if (this.inflight.has(key)) return this.inflight.get(key);
@@ -86,7 +87,7 @@ export class Catalog {
         const data=response.ok?await response.json():{};
         if(data.original_language)originalLanguage=new Intl.DisplayNames(['en'],{type:'language'}).of(data.original_language);
         const alternatives=data.alternative_titles?.titles||data.alternative_titles?.results||[];
-        aliases=[data.original_title||data.original_name,...alternatives.filter(x=>['RU','BR','PT','JP','FR','DE','ES','IT','TR'].includes(x.iso_3166_1)).map(x=>x.title)];
+        aliases=[data.original_title||data.original_name,...alternatives.filter(x=>ALIAS_REGIONS.has(x.iso_3166_1)).map(x=>x.title)];
         aliases=[...new Set(aliases.filter(x=>x&&x.toLowerCase()!==meta.name.toLowerCase()))];
       }catch{}
     }

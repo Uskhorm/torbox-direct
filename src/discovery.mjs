@@ -1,6 +1,6 @@
 import {parseTorrentTitle} from '@viren070/parse-torrent-title';
 import {BoundedCache,memoizeParser} from './cache.mjs';
-import {normaliseTitle} from '../vendor/aiostreams-parser.mjs';
+import {matchesReleaseEpisode,matchesYear,searchTitle,titleKey,titleKeys,uniqueReleases} from './matching.mjs';
 // Public index listings are shared by all accounts and every episode of a show.
 const torzListings=new BoundedCache({maxEntries:512,maxWeight:48*1024*1024});
 const torzPending=new Map();
@@ -9,15 +9,10 @@ const TORZ_TTL_MS=30*60000;
 // engine's season filter see the same names, so each is parsed once per instance.
 // Sized for a full Torz show listing; a smaller cache churned and re-parsed every search.
 export const parseReleaseName=memoizeParser(parseTorrentTitle,{maxEntries:60000,maxWeight:48*1024*1024});
-const parsePublicTitle=parseReleaseName;
-
 const KNABEN_FALLBACK_BELOW=40;
-export const normalizeTitle=value=>String(value||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/&/g,' and ').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
-export const canonicalTitle=value=>normaliseTitle(String(value||''));
-export function matchesTitle(raw,metadata,request){
-  const parsed=parsePublicTitle(raw);
-  if(![metadata.title,...metadata.aliases||[]].some(title=>canonicalTitle(parsed.title)===canonicalTitle(title)))return false;
-  if(parsed.year&&metadata.year&&(request.type==='movie'||request.season===1)&&Number(parsed.year)!==metadata.year)return false;
+export function matchesTitle(raw,metadata,request,titles=titleKeys(metadata)){
+  const parsed=parseReleaseName(raw);
+  if(!titles.has(titleKey(parsed.title))||!matchesYear(parsed.year,metadata,request))return false;
   if(request.season!==undefined&&parsed.seasons?.length&&!parsed.seasons.includes(request.season))return false;
   return true;
 }
@@ -26,22 +21,28 @@ export function matchesTitle(raw,metadata,request){
 export class HashDiscovery {
   constructor(index,{fetchImpl=fetch}={}){this.index=index;this.fetch=fetchImpl;this.inflight=new Map();}
   async candidates(request,metadata){
-    const key='hash-index:v5:'+request.key;
+    const key='hash-index:v6:'+request.key;
     const cached=this.index.getMetadata(key);
     if(cached&&Date.now()-cached.cachedAt<(cached.count?3600000:60000))return {count:cached.count,source:'hash-index-cache'};
     if(this.inflight.has(key))return this.inflight.get(key);
     const task=this.load(request,metadata,key).finally(()=>this.inflight.delete(key));this.inflight.set(key,task);return task;
   }
   async load(request,metadata,key){
-    const queries=[metadata.title,...(request.type==='movie'?[metadata.title+' IMAX',metadata.title+' 2160p']:[`${metadata.title} S${String(request.season).padStart(2,'0')}E${String(request.episode).padStart(2,'0')}`])];
-    const knaben=()=>queries.map(async query=>{
-      const url=new URL('https://api.knaben.org/v2/search');
-      for(const [name,value] of Object.entries({q:query,c:request.type==='movie'?'3000000':'2000000,6000000',s:'300',o:'seeders',dead:''}))url.searchParams.set(name,value);
-      const response=await this.fetch(url,{signal:AbortSignal.timeout(6500),redirect:'error'});
-      if(!response.ok)throw new Error('Hash index unavailable');
-      const data=await response.json();if(!Array.isArray(data.hits))throw new Error('Invalid hash index response');
-      return data.hits.filter(row=>/^[a-f0-9]{40}$/i.test(row.hash||'')&&row.title&&matchesTitle(row.title,metadata,request)).map(row=>({hash:row.hash.toLowerCase(),title:row.title,size:Number(row.bytes)||0,media:[request.key],mediaTrusted:false}));
-    });
+    const titles=titleKeys(metadata);
+    const knaben=()=>{
+      const episode=`S${String(request.season).padStart(2,'0')}E${String(request.episode).padStart(2,'0')}`;
+      const alternativeTitles=[searchTitle(metadata.title),...(metadata.aliases||[]).slice(0,2)];
+      const queries=new Set([metadata.title,...(request.type==='movie'?[`${metadata.title} IMAX`,`${metadata.title} 2160p`]:[`${metadata.title} ${episode}`]),
+        ...alternativeTitles.filter(title=>title&&title!==metadata.title).map(title=>request.type==='movie'?title:`${title} ${episode}`)]);
+      return [...queries].map(async query=>{
+        const url=new URL('https://api.knaben.org/v2/search');
+        for(const [name,value] of Object.entries({q:query,c:request.type==='movie'?'3000000':'2000000,6000000',s:'300',o:'seeders',dead:''}))url.searchParams.set(name,value);
+        const response=await this.fetch(url,{signal:AbortSignal.timeout(6500),redirect:'error'});
+        if(!response.ok)throw new Error('Hash index unavailable');
+        const data=await response.json();if(!Array.isArray(data.hits))throw new Error('Invalid hash index response');
+        return data.hits.filter(row=>/^[a-f0-9]{40}$/i.test(row.hash||'')&&row.title&&matchesTitle(row.title,metadata,request,titles)).map(row=>({hash:row.hash.toLowerCase(),title:row.title,size:Number(row.bytes)||0,media:[request.key],mediaTrusted:false}));
+      });
+    };
     const torz=(async()=>{
       const rows=[];
       // This is the public raw metadata index, not its Stremio addon or store API.
@@ -78,7 +79,7 @@ export class HashDiscovery {
           const attrs={size:item.size};
           if(!/^[a-f0-9]{40}$/i.test(hash||'')||!item.title)continue;
           const trusted=id===metadata.imdb.slice(2);
-          if(id&&!trusted||!trusted&&!matchesTitle(item.title,metadata,request))continue;
+          if(id&&!trusted||!trusted&&!matchesTitle(item.title,metadata,request,titles))continue;
           rows.push({hash:hash.toLowerCase(),title:item.title,size:Number(attrs.size)||0,media:[request.key],mediaTrusted:trusted});
         }
       }
@@ -88,9 +89,16 @@ export class HashDiscovery {
     // measured against a real account, adds under 1% of cached releases beyond Torz
     // and Zilean. Ask it only when Torz fails or comes back thin.
     const torzResult=await Promise.allSettled([torz]);
-    const thin=torzResult[0].status==='rejected'||torzResult[0].value.length<KNABEN_FALLBACK_BELOW;
+    const torzHashes=new Set();
+    if(torzResult[0].status==='fulfilled'){
+      for(const row of torzResult[0].value){
+        if(request.season===undefined||matchesReleaseEpisode(parseReleaseName(row.title),request))torzHashes.add(row.hash);
+        if(torzHashes.size>=KNABEN_FALLBACK_BELOW)break;
+      }
+    }
+    const thin=torzHashes.size<KNABEN_FALLBACK_BELOW;
     const responses=thin?[...torzResult,...await Promise.allSettled(knaben())]:torzResult;
-    const rows=[...new Map(responses.filter(x=>x.status==='fulfilled').flatMap(x=>x.value).map(row=>[row.hash,row])).values()];
+    const rows=uniqueReleases(responses.filter(x=>x.status==='fulfilled').flatMap(x=>x.value));
     if(responses.every(x=>x.status==='rejected'))throw Object.assign(new Error('Independent hash index unavailable'),{code:'HASH_INDEX_UNAVAILABLE',status:503});
     this.index.import(rows,'independent-hash-indexes');this.index.setMetadata(key,{count:rows.length});
     return {count:rows.length,source:'hash-index'};

@@ -32,4 +32,14 @@ These are simulated timings, not hosted latency claims. Live full-coverage cold 
 
 The benchmark fails if results disappear or the next episode/repeat performs another TorBox cache request. Tests additionally check overlapping hash requests, expiration of negative entries, fresh playback checks despite warm positive entries, account isolation, regenerated install-link rebasing, a best candidate after position 2,500, and more than 60 matching distinct files.
 
-Public hashes and public release metadata can be shared between accounts. TorBox responses, own-library inventories and playback URLs remain in bounded per-account memory. Positive availability lasts 45 seconds, negatives 8 seconds, successful response lists 45 seconds and empty response lists 5 seconds. Playback always bypasses search availability caches.
+Public hashes and public release metadata can be shared between accounts. Account availability, library snapshots and search responses are scoped to one account. Playback checks availability again before it can add any item.
+
+## Wider search and library matching
+
+The 22 cases in `test/search-matching.test.mjs` use invented movie and series names. One passed on `a689984` and all 22 pass with the search changes. They cover catalog aliases, punctuation, accents, sequel numbers, remakes, similarly named files, nested mixed packs, episode ranges, a second library page, stale misses, and ranking. One playback fixture checks that files with identical names and sizes still open the selected file, then confirms that a fresh cache miss stops playback.
+
+Public discovery queries a folded form of the title when it differs and uses aliases when the existing fallback is needed. Torz results for other seasons or episodes cannot fill the fallback threshold. Duplicate hashes keep verified title associations. At the soft deadline, a search waits within the existing hard limit if every result so far lacks a usable file or fails the profile filters.
+
+Library matching uses each video's name and the closest relevant folder before selecting a file. An explicitly different movie year is rejected. A yearless name can match without proving which version it is, and inferred one-year offsets are not accepted. The engine can combine a positive cache check with file details from the account listing. It refreshes the library after five minutes, and a newly listed file can invalidate an older cache miss. The hosted CDN has its own response lifetime of up to ten minutes. [TorBox API reference](https://api.torbox.app/docs)
+
+Three alternating Windows Node 24 runs of `npm run bench` gave median cold times of 362 ms before and 364 ms after, with 80 results and 13 TorBox calls in each run. The next episode took 117 ms before and 121 ms after, with zero TorBox calls. A separate simulated library of 3,000 items gave median first searches of 152 ms before and 149 ms after. These checks used fixtures. Live account results, playback and hosted latency were not measured.

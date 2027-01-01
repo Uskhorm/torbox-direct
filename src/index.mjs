@@ -38,7 +38,7 @@ export class ReleaseIndex {
     const tokens = title.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
     if (!tokens.length) return exact;
     const where = tokens.map(() => 'lower(title) LIKE ? ESCAPE \'\\\'').join(' AND ');
-    const titled=this.db.prepare(`SELECT * FROM releases WHERE ${where} LIMIT ?`).all(...tokens.map(t => '%'+t.replace(/[\\%_]/g,'\\$&')+'%'),limit).filter(row=>{
+    const titled=this.db.prepare(`SELECT * FROM releases WHERE source <> 'torbox-library' AND ${where} LIMIT ?`).all(...tokens.map(t => '%'+t.replace(/[\\%_]/g,'\\$&')+'%'),limit).filter(row=>{
       const words=row.title.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu)||[];
       return tokens.every(t=>words.includes(t));
     });

@@ -1,5 +1,6 @@
-import {parseFile,sortNative,normaliseTitle} from '../vendor/aiostreams-parser.mjs';
+import {parseFile,sortNative} from '../vendor/aiostreams-parser.mjs';
 import {createFormatter} from '../vendor/aiostreams-formatter.mjs';
+import {titleKey,titleKeys} from './matching.mjs';
 
 
 export function parseRelease(value){
@@ -25,7 +26,7 @@ export function parseRelease(value){
 
 export function parsedStream(release,cached,file,request,parse=parseRelease) {
   const folder=parse(release.title);
-  const filename=file.short_name||file.name.split(/[\\/]/).pop();
+  const filename=(file.short_name||file.name).split(/[\\/]/).pop();
   const parsed=parse(filename),fullName=release.title+' '+filename;
   const visualTags=[...new Set([...(folder.visualTags||[]),...(parsed.visualTags||[])])];
   if (/\bIMAX\b/i.test(fullName)&&!visualTags.includes('IMAX'))visualTags.push('IMAX');
@@ -44,13 +45,12 @@ export function parsedStream(release,cached,file,request,parse=parseRelease) {
 export function filterAndSort(streams,userData,metadata,request) {
   const normalize=s=>String(s).normalize('NFKC').replace(/&/g,' and ').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
   const titleWords=normalize(metadata.title).split(' ');
+  const titles=titleKeys(metadata);
   streams=streams.filter(s=>{
     const p=s.parsedFile;const combined=normalize(s.folderName+' '+s.filename);
-    if(!s._release.mediaMatched){
+    if(!s._release.mediaMatched&&!s._release.libraryFileMatched){
       if(userData.titleMatching?.enabled&&userData.titleMatching.mode==='exact'){
-        const title=normalize(metadata.title);
-        const latin=s=>normalize(s.replace(/[^\p{Script=Latin}\p{N}\s]/gu,' '));
-        if(!s._titles.some(t=>[metadata.title,...metadata.aliases||[]].some(expected=>normaliseTitle(t)===normaliseTitle(expected))||(latin(metadata.title)===title&&latin(t)===title)))return false;
+        if(!s._titles.some(title=>titles.has(titleKey(title))))return false;
       }else if(!titleWords.every(w=>combined.split(' ').includes(w)))return false;
       if((request.type==='movie'||request.season===1)&&userData.yearMatching?.enabled&&metadata.year&&p.year&&Number(p.year)!==metadata.year)return false;
     }

@@ -3,8 +3,10 @@ import {parseRequest,Catalog} from './catalog.mjs';
 import {MetadataSeed} from './seed.mjs';
 import {selectFile,TorBoxError} from './torbox.mjs';
 import {parsedStream,filterAndSort,formatter,parseRelease} from './format.mjs';
-import {HashDiscovery,normalizeTitle,parseReleaseName} from './discovery.mjs';
+import {HashDiscovery,parseReleaseName} from './discovery.mjs';
 import {BoundedCache,memoizeParser} from './cache.mjs';
+import {libraryCandidate,selectLibraryFile} from './library.mjs';
+import {matchesReleaseEpisode,titleKeys} from './matching.mjs';
 
 export function publicSources(index,{fetchImpl=fetch}={}){
   return {seed:new MetadataSeed(index,{fetchImpl}),discovery:new HashDiscovery(index,{fetchImpl})};
@@ -34,11 +36,9 @@ const priority=row=>(row.mediaMatched?4:0)+(/2160p|\b4k\b|\buhd\b/i.test(row.tit
 const sharedParseRelease=memoizeParser(parseRelease,{maxEntries:40000,maxWeight:48*1024*1024});
 
 export class DirectEngine {
-  // libraryIndex holds this account's own TorBox items. Hosted mode gives every
-  // configuration its own, so one account's library never reaches another's results.
-  constructor({index,libraryIndex=index,torbox,userData,signingKey,fetchImpl=fetch,tmdbKey,sources,onSearch,softDeadlineMs=SOFT_DEADLINE_MS,hardDeadlineMs=HARD_DEADLINE_MS}) {
+  constructor({index,libraryIndex=index,titleFallback=libraryIndex===index,torbox,userData,signingKey,fetchImpl=fetch,tmdbKey,sources,onSearch,softDeadlineMs=SOFT_DEADLINE_MS,hardDeadlineMs=HARD_DEADLINE_MS}) {
     this.softDeadlineMs=softDeadlineMs;this.hardDeadlineMs=hardDeadlineMs;
-    this.index=index;this.libraryIndex=libraryIndex;this.torbox=torbox;this.userData=userData;this.signingKey=signingKey;
+    this.index=index;this.titleFallback=titleFallback;this.torbox=torbox;this.userData=userData;this.signingKey=signingKey;
     this.catalog=new Catalog(index,{fetchImpl,tmdbKey});
     this.seed=sources?.seed||new MetadataSeed(index,{fetchImpl});
     this.discovery=sources?.discovery||new HashDiscovery(index,{fetchImpl});
@@ -66,11 +66,13 @@ export class DirectEngine {
   async search(type,id,publicBase) {
     const request=await this.catalog.resolve(parseRequest(type,id));const key=request.key;
     const previous=this.cache.get(key);
-    if(previous)return bindResult({...previous,metrics:{...previous.metrics,totalMs:0,cache:'response'}},publicBase);
+    if(previous&&previous.libraryAt===this.libraryAt&&Date.now()-this.libraryAt<LIBRARY_TTL_MS){
+      return bindResult({...previous.value,metrics:{...previous.value.metrics,totalMs:0,cache:'response'}},publicBase);
+    }
     if(this.inflight.has(key))return bindResult(await this.inflight.get(key),publicBase);
-    const pending=this._search(request,publicBase).then(value=>{
+    const pending=this._search(request,publicBase).then(({value,libraryAt})=>{
       const weight=value.streams.reduce((sum,stream)=>sum+512+2*((stream.url||'').length+(stream.name||'').length+(stream.description||'').length+(stream.behaviorHints.filename||'').length),512);
-      this.cache.set(key,value,{ttl:!value.streams.length?5000:value.metrics.partial?PARTIAL_TTL_MS:RESULT_TTL_MS,weight});
+      this.cache.set(key,{value,libraryAt},{ttl:!value.streams.length?5000:value.metrics.partial?PARTIAL_TTL_MS:RESULT_TTL_MS,weight});
       return value;
     }).finally(()=>this.inflight.delete(key));
     this.inflight.set(key,pending);return bindResult(await pending,publicBase);
@@ -86,38 +88,49 @@ export class DirectEngine {
     const libraryPending=this.refreshLibrary().catch(()=>{});
     // Every candidate seen, and the hashes already sent to TorBox. Each source that
     // lands sends only its new hashes, so TorBox work overlaps with slower sources.
-    const candidates=new Map(),sent=new Set(),cached=new Map(),checks=[];
+    const candidates=new Map(),ownedCandidates=new Map(),sent=new Set(),cached=new Map(),checks=[];
+    let library,libraryAt;
     let indexMs=0,torboxStart,checkFailure,checkOk=0;
-    const titleWords=normalizeTitle(meta.title).split(' ');
-    const passes=row=>{
-      if(request.season===undefined||this.ownedHashes?.has(row.hash))return true;
-      const parsed=this.parseCandidate(row.title);
-      if(parsed.seasons?.length&&!parsed.seasons.includes(request.season))return false;
-      if(parsed.seasons?.length&&parsed.episodes?.length&&!parsed.episodes.includes(request.episode))return false;
-      return true;
-    };
+    const previousSeasons=Object.entries(meta.seasonEpisodes||{}).filter(([season])=>Number(season)<request.season);
+    const absoluteEpisode=request.anime&&(request.season===1||previousSeasons.length===request.season-1)?previousSeasons.reduce((sum,[,count])=>sum+count,request.episode):undefined;
+    const titles=titleKeys(meta);
+    const firstWords=[...new Set([...titles].map(title=>title.split(' ',1)[0]))];
+    const context={titles,firstWords,meta,request,absoluteEpisode};
+    const passes=row=>request.season===undefined||ownedCandidates.has(row.hash)||matchesReleaseEpisode(this.parseCandidate(row.title),request);
+    function* candidateRows(){
+      yield* candidates.values();
+      for(const row of ownedCandidates.values())if(!candidates.has(row.hash))yield row;
+    }
     const collect=()=>{try{collectNow();}catch{}};
     const collectNow=()=>{
       const then=performance.now();
-      let rows=this.index.search(request.key,meta.title,-1,{titleFallback:this.libraryIndex===this.index});
-      if(this.libraryIndex!==this.index)rows=[...this.libraryIndex.search(request.key,meta.title,-1),...rows];
+      const rows=this.index.search(request.key,meta.title,-1,{titleFallback:this.titleFallback});
       for(const row of rows){
         const prior=candidates.get(row.hash);
         // The index keeps the latest title for a hash; only the verified flag is sticky.
         candidates.set(row.hash,prior?{...row,mediaMatched:prior.mediaMatched||row.mediaMatched}:row);
       }
-      for(const item of this.libraryFiles||[]){
-        if(!titleWords.every(word=>item.words.has(word)))continue;
-        const prior=candidates.get(item.hash);
-        candidates.set(item.hash,{...prior,hash:item.hash,title:item.title,size:item.size,source:'torbox-library-files',mediaMatched:prior?.mediaMatched||false});
+      const currentLibrary=Date.now()-this.libraryAt<LIBRARY_TTL_MS?this.library:undefined;
+      if(library!==currentLibrary){
+        library=currentLibrary;
+        libraryAt=library?this.libraryAt:undefined;
+        ownedCandidates.clear();
+        for(const [hash,item] of library||[]){
+          const match=libraryCandidate(item,context);
+          if(!match)continue;
+          // A public result can have checked this hash before the library refresh
+          // cleared a stale miss. The TorBox client coalesces live lookups.
+          if(match.file&&!cached.has(hash))sent.delete(hash);
+          ownedCandidates.set(hash,{...match,hash,size:item.size,source:'torbox-library-files'});
+        }
       }
       const batch=[];
-      for(const row of candidates.values())if(!sent.has(row.hash)&&passes(row)){sent.add(row.hash);batch.push(row);}
+      for(const row of candidateRows())if(!sent.has(row.hash)&&passes(row)){sent.add(row.hash);batch.push(row);}
       indexMs+=performance.now()-then;
       if(!batch.length)return;
       torboxStart??=performance.now();
       batch.sort((a,b)=>priority(b)-priority(a));
-      checks.push(this.torbox.checkCached(batch.map(row=>row.hash),{onFound:(hash,item)=>cached.set(hash,item)})
+      checks.push(this.torbox.checkCached(batch.map(row=>row.hash),{allowWithoutFiles:true,onFound:(hash,item)=>cached.set(hash,item)})
         .then(found=>{for(const [hash,item] of found)cached.set(hash,item);checkOk++;},error=>{checkFailure=error;}));
     };
     collect();
@@ -128,26 +141,40 @@ export class DirectEngine {
       return 'complete';
     })();
     const elapsed=()=>performance.now()-start;
+    const rank=()=>{
+      const rows=[...candidateRows()].filter(row=>sent.has(row.hash)&&passes(row));
+      const matched=[];
+      for(const row of rows){
+        const item=cached.get(row.hash);if(!item)continue;
+        const owned=library?.get(row.hash);
+        if(owned){
+          const candidate=ownedCandidates.get(row.hash);
+          const match=candidate?.file?candidate:selectLibraryFile(item.files||[],owned.name,context);
+          if(!match)continue;
+          const release={...row,title:match.title,libraryFileMatched:true};
+          const stream=parsedStream(release,item,match.file,request,this.parseTitle);
+          stream.library=true;
+          matched.push(stream);
+        }else{
+          const file=selectFile(item.files||[],{...request,title:meta.title,aliases:meta.aliases,year:meta.year,folderName:row.title,absoluteEpisode,parse:this.parseTitle});
+          if(file)matched.push(parsedStream(row,item,file,request,this.parseTitle));
+        }
+      }
+      return {rows,matched,ranked:filterAndSort(matched,this.userData,meta,request)};
+    };
     let outcome=await Promise.race([complete,delay(this.softDeadlineMs-elapsed()).then(()=>'soft')]);
-    if(outcome==='soft'&&!cached.size)outcome=await Promise.race([complete,delay(this.hardDeadlineMs-elapsed()).then(()=>'hard')]);
+    let snapshot=outcome==='soft'&&cached.size?rank():undefined;
+    if(outcome==='soft'&&!snapshot?.ranked.length){
+      outcome=await Promise.race([complete,delay(this.hardDeadlineMs-elapsed()).then(()=>'hard')]);
+      snapshot=undefined;
+    }
     const partial=outcome!=='complete';
     if(partial)waitUntil(complete);
     const torboxMs=torboxStart===undefined?0:performance.now()-torboxStart;
-    const rows=[...candidates.values()].filter(row=>sent.has(row.hash)&&passes(row));
+    const {rows,matched,ranked}=snapshot||rank();
     if(!rows.length&&state.seed==='rejected'&&state.discovery==='rejected')throw seedError;
     if(!cached.size&&checkFailure&&!checkOk&&!partial)throw checkFailure;
     const source=state.seed==='fulfilled'?seedValue.source:state.seed==='pending'?'pending':'existing-index';
-    const matched=[];
-    const previousSeasons=Object.entries(meta.seasonEpisodes||{}).filter(([season])=>Number(season)<request.season);
-    const absoluteEpisode=request.anime&&(request.season===1||previousSeasons.length===request.season-1)?previousSeasons.reduce((sum,[,count])=>sum+count,request.episode):undefined;
-    for(const release of rows) {
-      const item=cached.get(release.hash);if(!item)continue;
-      const file=selectFile(item.files,{...request,title:meta.title,folderName:release.title,absoluteEpisode,parse:this.parseTitle});if(!file)continue;
-      const stream=parsedStream(release,item,file,request,this.parseTitle);
-      stream.library=this.ownedHashes?.has(release.hash)||false;
-      matched.push(stream);
-    }
-    const ranked=filterAndSort(matched,this.userData,meta,request);
     // Deduplicate the actual selected file, preserving distinct remuxes/editions.
     const seen=new Set();
     const unique=ranked.filter(s=>{const key=`${s.filename}:${s.size}`;if(seen.has(key))return false;seen.add(key);return true;});
@@ -158,19 +185,14 @@ export class DirectEngine {
       const token=this.sign({h:s._release.hash,f:s._file.id,n:s._file.short_name||s._file.name,s:s._file.size,exp:Date.now()+24*3600000});
       return {...rendered,url:publicBase+'/play/'+token,behaviorHints:{filename:s.filename,videoSize:s.size,folderSize:s.folderSize,service:'torbox',cached:true,notWebReady:!/^.*\.mp4$/i.test(s.filename)||/hevc|h\.?265|av1/i.test(s.parsedFile.encode||'')||s.parsedFile.visualTags.some(t=>/DV|HDR/.test(t)),bingeGroup:`torbox-direct|${s.parsedFile.resolution}|${s.parsedFile.quality}`}};
     }));
-    return {streams,metrics:{totalMs:Math.round(performance.now()-start),catalogMs:Math.round(catalogMs),indexMs:Math.round(indexMs),torboxMs:Math.round(torboxMs),cache:source,hashIndex:state.discovery==='fulfilled'?discoveryValue.source:state.discovery==='pending'?'pending':'unavailable',candidates:rows.length,cached:cached.size,matched:matched.length,returned:streams.length,...(partial?{partial:outcome}:{})}};
+    return {libraryAt,value:{streams,metrics:{totalMs:Math.round(performance.now()-start),catalogMs:Math.round(catalogMs),indexMs:Math.round(indexMs),torboxMs:Math.round(torboxMs),cache:source,hashIndex:state.discovery==='fulfilled'?discoveryValue.source:state.discovery==='pending'?'pending':'unavailable',candidates:rows.length,cached:cached.size,matched:matched.length,returned:streams.length,...(partial?{partial:outcome}:{})}}};
   }
   async refreshLibrary() {
-    // The whole library listing is fetched and indexed per refresh: keep it for 5 minutes.
+    // This snapshot belongs to the engine's account and is replaced on refresh.
     if(this.libraryAt&&Date.now()-this.libraryAt<LIBRARY_TTL_MS)return;
     if(this.libraryPending)return this.libraryPending;
-    this.libraryPending=this.torbox.listOwned().then(items=>{
-      this.ownedHashes=new Set(items.map(x=>x.hash?.toLowerCase()).filter(Boolean));
-      this.libraryFiles=items.flatMap(item=>(item.files||[]).filter(file=>/\.(mkv|mp4|m4v|avi|webm|mov|m2ts|ts)$/i.test(file.name||'')&&!/(?:^|[ /\\._-])(sample|trailer|featurette)(?:[ /\\._-]|$)/i.test(file.name)).map(file=>{
-        const title=(file.short_name||file.name).split(/[\\/]/).pop();
-        return {hash:String(item.hash||'').toLowerCase(),title,size:item.size,words:new Set(normalizeTitle(title).split(' '))};
-      })).filter(item=>/^[a-f0-9]{40}$/i.test(item.hash||''));
-      this.libraryIndex.import(items.filter(x=>x.hash&&x.name).map(x=>({hash:x.hash,title:x.name,size:x.size})),'torbox-library');
+    this.libraryPending=this.torbox.listOwned({fresh:true}).then(items=>{
+      this.library=new Map(items.filter(item=>/^[a-f0-9]{40}$/i.test(item?.hash||'')).map(item=>[item.hash.toLowerCase(),item]));
       this.libraryAt=Date.now();
     }).finally(()=>this.libraryPending=null);
     return this.libraryPending;

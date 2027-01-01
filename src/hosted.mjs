@@ -105,10 +105,10 @@ export function createHostedHandler({secret=process.env.TORBOX_DIRECT_SECRET,pub
     if(engines.size>=MAX_ENGINES){
       const idle=[...engines].find(([,entry])=>!entry.activeRequests);
       if(!idle)throw new ConfigurationError('ADDON_BUSY','Try again in a moment.',503);
-      engines.delete(idle[0]);idle[1].libraryIndex.close();
+      engines.delete(idle[0]);
     }
     engine=new DirectEngine({
-      index,libraryIndex:new ReleaseIndex(),
+      index,titleFallback:false,
       torbox:new TorBox({apiKey:config.apiKey,fetchImpl}),
       userData:preferences,signingKey:cipher.signingKey(id),tmdbKey:config.tmdbKey,fetchImpl,sources,
     });

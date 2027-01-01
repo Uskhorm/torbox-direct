@@ -1,6 +1,6 @@
 import {parseTorrentTitle} from '@viren070/parse-torrent-title';
 import {BoundedCache} from './cache.mjs';
-import {normaliseTitle} from '../vendor/aiostreams-parser.mjs';
+import {titleKey,titleKeys} from './matching.mjs';
 const HASH = /^[a-f0-9]{40}$/i;
 // A torrent's file list never changes, so it is shared across accounts and kept for
 // a day. Availability is still asked of TorBox on every uncached search; only the
@@ -10,6 +10,7 @@ const FILE_LIST_TTL_MS=24*3600000;
 // Playback always rechecks availability, so search-time answers can be reused across
 // episodes of the same show: season packs are the bulk of every episode's candidates.
 const AVAILABLE_TTL_MS=15*60000,UNAVAILABLE_TTL_MS=10*60000;
+const NO_FILE_LIST_TTL_MS=8000;
 // Small chunks run in parallel: one multi-thousand-hash request with file lists is
 // TorBox's slowest path. Six in flight stays well inside its 300 requests/minute.
 const CHECK_BATCH=250,CHECK_CONCURRENCY=6;
@@ -67,13 +68,16 @@ export class TorBox {
 
   // onFound(hash,item) fires as each chunk answers, so a caller can use early results
   // while slower chunks are still in flight. The returned map is the complete answer.
-  async checkCached(hashes,{fresh=false,onFound}={}) {
+  async checkCached(hashes,{fresh=false,onFound,allowWithoutFiles=false}={}) {
     hashes = [...new Set(hashes.map(h => String(h).toLowerCase()))];
     if (hashes.some(h => !HASH.test(h))) throw new TorBoxError('BAD_HASH', 'Invalid torrent hash', 400);
     const found=new Map(),missing=[],waiting=[];
+    const report=(hash,item)=>{
+      if(item&&(allowWithoutFiles||item.files?.length)){found.set(hash,item);onFound?.(hash,item);}
+    };
     for(const hash of hashes){
       const hit=fresh?undefined:this.availability.get(hash)??this.negativeAvailability.get(hash);
-      if(hit!==undefined){if(hit){found.set(hash,hit);onFound?.(hash,hit);}continue;}
+      if(hit!==undefined){report(hash,hit);continue;}
       const pending=fresh?undefined:this.availabilityPending.get(hash);
       if(pending)waiting.push({hash,pending});else missing.push(hash);
     }
@@ -90,7 +94,7 @@ export class TorBox {
       this._requestCached(missing,(chunk,result)=>{
         for(const hash of chunk){
           const item=result.get(hash)||null;
-          if(item){this.availability.set(hash,item,{ttl:AVAILABLE_TTL_MS,weight:fileListWeight(item)});this.negativeAvailability.delete(hash);}
+          if(item){this.availability.set(hash,item,{ttl:item.files?.length?AVAILABLE_TTL_MS:NO_FILE_LIST_TTL_MS,weight:fileListWeight(item)});this.negativeAvailability.delete(hash);}
           else{this.availability.delete(hash);this.negativeAvailability.set(hash,null,{ttl:UNAVAILABLE_TTL_MS,weight:64});}
           deferred.get(hash).resolve(item);
         }
@@ -100,7 +104,7 @@ export class TorBox {
     }
     const results=await Promise.allSettled(waiting.map(async({hash,pending})=>{
       const item=await pending;
-      if(item){found.set(hash,item);onFound?.(hash,item);}
+      report(hash,item);
     }));
     let failure,succeeded=hashes.length-waiting.length;
     for(const result of results){
@@ -128,13 +132,13 @@ export class TorBox {
         catch(error){if(['BAD_TOKEN','AUTH_ERROR','NO_AUTH'].includes(error.code))auth=error;failure=error;continue;}
         const found=new Map(),requested=new Set(chunk);
         for (const [key, item] of Object.entries(data || {})) {
-          const hash = (item?.hash || key).toLowerCase();
-          if (!requested.has(hash) || !item || typeof item !== 'object') continue;
-          if (listFiles) {
-            if (Array.isArray(item.files) && item.files.length) {found.set(hash, item);torrentFiles.set(hash,item,{ttl:FILE_LIST_TTL_MS,weight:fileListWeight(item)});}
-          } else {
-            const listed=torrentFiles.get(hash);if(listed)found.set(hash,listed);
-          }
+          if (!item || typeof item !== 'object' || Array.isArray(item) || item.cached===false) continue;
+          const hash = String(item.hash||key).toLowerCase();
+          if (!requested.has(hash)) continue;
+          if(Array.isArray(item.files)&&item.files.length){
+            found.set(hash,item);
+            torrentFiles.set(hash,item,{ttl:FILE_LIST_TTL_MS,weight:fileListWeight(item)});
+          }else found.set(hash,torrentFiles.get(hash)||{hash,files:[]});
         }
         onChunk(chunk,found);
       }
@@ -153,6 +157,14 @@ export class TorBox {
       items.push(...page);
       if (page.length < 1000) break;
     }
+    // A file listing appears when an account item finishes. An earlier cache miss
+    // may predate that transition, so ask TorBox again when the title is opened.
+    const previouslyListed=new Set((this.owned||[]).filter(item=>item?.files?.length).map(item=>String(item.hash||'').toLowerCase()));
+    for(const item of items){
+      if(!item?.files?.length||!HASH.test(item.hash||''))continue;
+      const hash=item.hash.toLowerCase();
+      if(!previouslyListed.has(hash))this.negativeAvailability.delete(hash);
+    }
     this.owned = items;
     this.ownedAt = Date.now();
     return items;
@@ -169,7 +181,7 @@ export class TorBox {
 
   async _ensureOwned(hash) {
     // Recheck at playback time. A stale positive search result must never start a download.
-    if (!(await this.checkCached([hash],{fresh:true})).has(hash)) throw new TorBoxError('NO_LONGER_CACHED', 'This release is no longer cached on TorBox', 409);
+    if (!(await this.checkCached([hash],{fresh:true,allowWithoutFiles:true})).has(hash)) throw new TorBoxError('NO_LONGER_CACHED', 'This release is no longer cached on TorBox', 409);
     const existing = (await this.listOwned()).find(t => t.hash?.toLowerCase() === hash);
     if (existing) return existing;
     const form = new FormData();
@@ -195,7 +207,8 @@ export class TorBox {
 
   async playback(hash, chosenFile) {
     const item = await this.ensureOwned(hash);
-    const file = (item.files || []).find(f => (f.short_name || f.name) === (chosenFile.short_name || chosenFile.name) && Number(f.size) === Number(chosenFile.size));
+    const matches = (item.files || []).filter(f => (f.short_name || f.name) === (chosenFile.short_name || chosenFile.name) && Number(f.size) === Number(chosenFile.size));
+    const file=matches.length===1?matches[0]:matches.find(f=>f.id===chosenFile.id);
     if (!file || !Number.isInteger(file.id)) throw new TorBoxError('FILE_NOT_FOUND', 'The selected file is no longer in this TorBox item', 409);
     const link = await this.request('/torrents/requestdl', { query: { token: this.apiKey, torrent_id: item.id, file_id: file.id, redirect: false } });
     let url;
@@ -205,17 +218,33 @@ export class TorBox {
   }
 }
 
-export function selectFile(files, { season, episode, title, anime, absoluteEpisode, folderName,parse=parseTorrentTitle } = {}) {
-  const videos = files.filter(f => Number.isInteger(f.id) && /\.(mkv|mp4|m4v|avi|webm|mov|m2ts|ts)$/i.test(f.name || '') && !/(?:^|[ /\\._-])(sample|trailer|featurette)(?:[ /\\._-]|$)/i.test(f.name));
+export const videoFilename=file=>(file.short_name||file.name||'').split(/[\\/]/).pop();
+export function isVideoFile(file){
+  const path=file?.name||file?.short_name||'';
+  return Number.isInteger(file?.id)&&/\.(mkv|mp4|m4v|avi|webm|mov|m2ts|ts)$/i.test(path)&&!/(?:^|[ /\\._-])(sample|trailer|featurette)(?:[ /\\._-]|$)/i.test(path);
+}
+
+export function selectFile(files, { season, episode, title, aliases, year, anime, absoluteEpisode, folderName,parse=parseTorrentTitle } = {}) {
+  const videos = files.filter(isVideoFile);
   if (season !== undefined && episode !== undefined) {
     const matched = videos.filter(f => {
       const name = f.name || '';
-      const explicit = [...name.matchAll(/S(\d{1,2})E(\d{1,3})(?!\d)/gi)];
-      if (explicit.length) return explicit.some(m => Number(m[1]) === season && Number(m[2]) === episode);
-      const alternate = name.match(/(?:^|[^\d])(\d{1,2})x(\d{2,3})(?!\d)/i);
+      const filename=videoFilename(f);
+      const explicit=[...filename.matchAll(/S(\d{1,2})[ ._-]*E(\d{1,3})(?!\d)/gi)];
+      if(explicit.some(m=>Number(m[1])===season&&Number(m[2])===episode))return true;
+      if(explicit.length){
+        // Repeated E markers and ranges live in the same filename as the season.
+        const [first]=explicit;
+        const tail=filename.slice(first.index+first[0].length);
+        return explicit.length===1&&Number(first[1])===season&&/^(?:E\d|[ ._]*-[ ._]*E?\d)/i.test(tail)&&!!parse(filename).episodes?.includes(episode);
+      }
+      const alternate = filename.match(/(?:^|[^\p{L}\p{N}])(\d{1,2})x(\d{1,3})(?=$|[^\p{L}\p{N}])/iu);
       if(alternate)return Number(alternate[1])===season&&Number(alternate[2])===episode;
+      const directory=name.slice(0,Math.max(name.lastIndexOf('/'),name.lastIndexOf('\\'))+1);
+      const pathEpisode=[...directory.matchAll(/(?:S(\d{1,2})E(\d{1,3})|(?:^|[^\d])(\d{1,2})x(\d{2,3}))(?!\d)/gi)];
+      if(pathEpisode.length)return pathEpisode.some(m=>Number(m[1]??m[3])===season&&Number(m[2]??m[4])===episode);
       if(!anime||!Number.isInteger(absoluteEpisode))return false;
-      const parsed=parse((f.short_name||name).split(/[\\/]/).pop());
+      const parsed=parse(filename);
       const folder=parse(folderName||'');
       if(folder.seasons?.length&&!folder.seasons.includes(season))return false;
       const target=folder.seasons?.length?episode:absoluteEpisode;
@@ -224,7 +253,11 @@ export function selectFile(files, { season, episode, title, anime, absoluteEpiso
     return matched.sort((a,b) => b.size - a.size)[0] || null;
   }
   if(videos.length>1&&title){
-    const specific=videos.filter(f=>normaliseTitle(parse(f.short_name||f.name.split(/[\\/]/).pop()).title||'')===normaliseTitle(title));
+    const titles=titleKeys({title,aliases});
+    const specific=videos.filter(file=>{
+      const parsed=parse(videoFilename(file));
+      return titles.has(titleKey(parsed.title))&&(!year||!parsed.year||Number(parsed.year)===year);
+    });
     return specific.sort((a,b)=>b.size-a.size)[0]||null;
   }
   return videos.sort((a,b) => b.size - a.size)[0] || null;
