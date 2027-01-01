@@ -22,6 +22,7 @@ const RESULT_TTL_MS=10*60000;
 // and warm the availability cache, so reopening the list a moment later is complete.
 const PARTIAL_TTL_MS=20000;
 const LIBRARY_TTL_MS=5*60000;
+const FILM_FALLBACK_BELOW=3;
 // Answer once something cached is found and this much time has passed; slow sources
 // and TorBox chunks still in flight finish in the background. With nothing found yet,
 // keep waiting up to the hard limit rather than answer empty.
@@ -135,11 +136,6 @@ export class DirectEngine {
     };
     collect();
     const sources=[seedPending,discoveryPending,libraryPending].map(pending=>pending.then(collect));
-    const complete=(async()=>{
-      await Promise.all(sources);
-      for(let settled=0;settled<checks.length;settled=checks.length)await Promise.all(checks.slice(settled));
-      return 'complete';
-    })();
     const elapsed=()=>performance.now()-start;
     const rank=()=>{
       const rows=[...candidateRows()].filter(row=>sent.has(row.hash)&&passes(row));
@@ -165,8 +161,31 @@ export class DirectEngine {
           matched.push(stream);
         }
       }
-      return {rows,matched,ranked:filterAndSort(matched,this.userData,meta,request)};
+      // Deduplicate the actual selected file, preserving distinct remuxes/editions.
+      const seen=new Set();
+      const ranked=filterAndSort(matched,this.userData,meta,request).filter(stream=>{
+        const key=`${stream.filename}:${stream.size}`;
+        if(seen.has(key))return false;
+        seen.add(key);
+        return true;
+      });
+      return {rows,matched,ranked};
     };
+    let completedRanking;
+    const complete=(async()=>{
+      await Promise.all(sources);
+      await Promise.all(checks);
+      if(discoveryValue?.knabenDeferred&&this.discovery.expandMovie){
+        completedRanking=rank();
+        if(completedRanking.ranked.length<FILM_FALLBACK_BELOW&&await this.discovery.expandMovie(request,meta).catch(()=>0)){
+          const checked=checks.length;
+          collect();
+          await Promise.all(checks.slice(checked));
+          completedRanking=rank();
+        }
+      }
+      return 'complete';
+    })();
     let outcome=await Promise.race([complete,delay(this.softDeadlineMs-elapsed()).then(()=>'soft')]);
     let snapshot=outcome==='soft'&&cached.size?rank():undefined;
     if(outcome==='soft'&&!snapshot?.ranked.length){
@@ -176,16 +195,13 @@ export class DirectEngine {
     const partial=outcome!=='complete';
     if(partial)waitUntil(complete);
     const torboxMs=torboxStart===undefined?0:performance.now()-torboxStart;
-    const {rows,matched,ranked}=snapshot||rank();
+    const {rows,matched,ranked}=snapshot||(outcome==='complete'&&completedRanking)||rank();
     if(!rows.length&&state.seed==='rejected'&&state.discovery==='rejected')throw seedError;
     if(!cached.size&&checkFailure&&!checkOk&&!partial)throw checkFailure;
     const source=state.seed==='fulfilled'?seedValue.source:state.seed==='pending'?'pending':'existing-index';
-    // Deduplicate the actual selected file, preserving distinct remuxes/editions.
-    const seen=new Set();
-    const unique=ranked.filter(s=>{const key=`${s.filename}:${s.size}`;if(seen.has(key))return false;seen.add(key);return true;});
-    this.onSearch?.({request,metadata:meta,rows,cached,matched,ranked:unique});
+    this.onSearch?.({request,metadata:meta,rows,cached,matched,ranked});
     const fmt=formatter(this.userData,meta);
-    const streams=await Promise.all(unique.map(async s=>{
+    const streams=await Promise.all(ranked.map(async s=>{
       const rendered=await fmt.format(s);
       const token=this.sign({h:s._release.hash,f:s._file.id,n:s._file.short_name||s._file.name,s:s._file.size,exp:Date.now()+24*3600000});
       return {...rendered,url:publicBase+'/play/'+token,behaviorHints:{filename:s.filename,videoSize:s.size,folderSize:s.folderSize,service:'torbox',cached:true,notWebReady:!/^.*\.mp4$/i.test(s.filename)||/hevc|h\.?265|av1/i.test(s.parsedFile.encode||'')||s.parsedFile.visualTags.some(t=>/DV|HDR/.test(t)),bingeGroup:`torbox-direct|${s.parsedFile.resolution}|${s.parsedFile.quality}`}};

@@ -216,6 +216,40 @@ test('a public movie pack selects an alias in the right year and keeps normal ra
   assert.deepEqual(selected(engine,await engine.search('movie','tt123',base)),[3,1]);
 });
 
+for(const [imdb,available,expected] of [['tt56123002',0,[9]],['tt56123003',1,[9,1]],['tt56123004',3,[3,2,1]]]){
+  test(`wide film search with ${available} distinct playable results from the first index`,async t=>{
+    const title='The Copper Orchard';
+    const releases=Array.from({length:40},(_,i)=>item(3000+i,`The.Copper.Orchard.2024.1080p.WEB-DL-G${i}`,[]));
+    const duplicate=available===1;
+    const usable=releases.slice(0,duplicate?3:available).map((row,i)=>({
+      ...row,files:[file(duplicate?1:i+1,`${duplicate?releases[0].name:row.name}.mkv`)],
+    }));
+    const extra=item(3100,'The Orchard of Copper',[file(9,'The.Orchard.of.Copper.2024.2160p.BluRay.REMUX.mkv')]);
+    const remake=item(3101,title,[file(10,'The.Copper.Orchard.2023.2160p.mkv')]);
+    const sequel=item(3102,title,[file(11,'The.Copper.Orchard.II.2024.2160p.mkv')]);
+    const index=new ReleaseIndex(),knaben=[],checked=[];
+    const discovery=new HashDiscovery(index,{fetchImpl:async url=>{
+      const u=new URL(url);
+      if(u.hostname==='api.knaben.org'){
+        knaben.push(u.searchParams.get('q'));
+        return reply({hits:[remake,sequel,...(u.searchParams.get('q')===extra.name?[extra]:[])].map(row=>({hash:row.hash,title:row.files[0].name}))});
+      }
+      return reply({channel:{items:releases.map(row=>({guid:row.hash,title:row.name,attr:[{'@attributes':{name:'imdb',value:imdb.slice(2)}}]}))}});
+    }});
+    const engine=fixture(t,{index,meta:{imdb,title},aliases:[extra.name],sources:{seed:emptySource,discovery},torbox:{listOwned:async()=>[],checkCached:async hashes=>{
+      checked.push(...hashes);
+      return new Map([...usable,extra,remake,sequel].filter(row=>hashes.includes(row.hash)).map(row=>[row.hash,row]));
+    }}});
+    assert.deepEqual(selected(engine,await engine.search('movie',imdb,base)),expected);
+    assert.equal(knaben.includes(extra.name),available<3);
+    assert.ok(!checked.includes(remake.hash)&&!checked.includes(sequel.hash));
+    const queries=knaben.length;
+    engine.cache.delete(`movie:${imdb}`);
+    assert.deepEqual(selected(engine,await engine.search('movie',imdb,base)),expected);
+    assert.equal(knaben.length,queries,'reopening the same film does not repeat the wider lookup');
+  });
+}
+
 test('public season packs find short alternate episode numbers and episode ranges',async t=>{
   const rows=[item(1,'Example S02',[file(1,'Example.2x3.1080p.mkv'),file(2,'Example.2x4.1080p.mkv')]),
     item(2,'Example S02',[file(3,'Example.S02E02-E04.1080p.mkv'),file(4,'Example.S01E03.1080p.mkv')])];
