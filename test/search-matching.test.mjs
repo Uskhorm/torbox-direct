@@ -242,3 +242,22 @@ test('a cached pack without a usable file does not cut off a slower valid result
   await delayed;
   assert.deepEqual(selected(engine,result),[2]);
 });
+
+test('an owned release verified by ID stays listed when its file name is in another language',async t=>{
+  const owned=item(1,'Другое имя',[file(1,'Другое.имя.2024.2160p.BluRay.REMUX.mkv')]);
+  const unverified=item(2,'Чужое имя',[file(2,'Чужое.имя.2024.2160p.BluRay.REMUX.mkv')]);
+  const index=new ReleaseIndex();
+  index.import([{hash:owned.hash,title:owned.name,media:['movie:tt123']},{hash:unverified.hash,title:unverified.name,media:['movie:tt123'],mediaTrusted:false}],'fixture');
+  const engine=fixture(t,{index,items:[owned,unverified]});
+  assert.deepEqual(selected(engine,await engine.search('movie','tt123',base)),[1]);
+});
+
+test('a public movie pack tolerates a one-year catalog difference but not a remake',async t=>{
+  const extra=id=>file(id,'Making.Of.mkv',10);
+  const rows=[item(1,'Example 2023',[file(1,'Example.2023.1080p.BluRay.mkv'),extra(2)]),
+    item(2,'Example 2019',[file(3,'Example.2019.1080p.BluRay.mkv'),extra(4)])];
+  const index=new ReleaseIndex();
+  index.import(rows.map(row=>({hash:row.hash,title:row.name,media:['movie:tt123']})),'fixture');
+  const engine=fixture(t,{index,torbox:{listOwned:async()=>[],checkCached:async()=>new Map(rows.map(row=>[row.hash,row]))}});
+  assert.deepEqual(selected(engine,await engine.search('movie','tt123',base)),[1]);
+});

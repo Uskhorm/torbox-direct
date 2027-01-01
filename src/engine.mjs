@@ -147,17 +147,22 @@ export class DirectEngine {
       for(const row of rows){
         const item=cached.get(row.hash);if(!item)continue;
         const owned=library?.get(row.hash);
-        if(owned){
-          const candidate=ownedCandidates.get(row.hash);
-          const match=candidate?.file?candidate:selectLibraryFile(item.files||[],owned.name,context);
-          if(!match)continue;
+        const candidate=ownedCandidates.get(row.hash);
+        const match=owned&&(candidate?.file?candidate:selectLibraryFile(item.files||[],owned.name,context));
+        // An ID-verified release can be owned under a name no alias covers. Treat it
+        // like any other verified release instead of hiding it.
+        if(owned&&!match&&!row.mediaMatched)continue;
+        if(match){
           const release={...row,title:match.title,libraryFileMatched:true};
           const stream=parsedStream(release,item,match.file,request,this.parseTitle);
           stream.library=true;
           matched.push(stream);
         }else{
           const file=selectFile(item.files||[],{...request,title:meta.title,aliases:meta.aliases,year:meta.year,folderName:row.title,absoluteEpisode,parse:this.parseTitle});
-          if(file)matched.push(parsedStream(row,item,file,request,this.parseTitle));
+          if(!file)continue;
+          const stream=parsedStream(row,item,file,request,this.parseTitle);
+          stream.library=!!owned;
+          matched.push(stream);
         }
       }
       return {rows,matched,ranked:filterAndSort(matched,this.userData,meta,request)};

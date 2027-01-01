@@ -254,11 +254,12 @@ export function selectFile(files, { season, episode, title, aliases, year, anime
   }
   if(videos.length>1&&title){
     const titles=titleKeys({title,aliases});
-    const specific=videos.filter(file=>{
-      const parsed=parse(videoFilename(file));
-      return titles.has(titleKey(parsed.title))&&(!year||!parsed.year||Number(parsed.year)===year);
-    });
-    return specific.sort((a,b)=>b.size-a.size)[0]||null;
+    const named=videos.map(file=>({file,parsed:parse(videoFilename(file))})).filter(({parsed})=>titles.has(titleKey(parsed.title)));
+    // Catalogs and releases can disagree by a year (festival or regional release).
+    // Accept that only when no file carries the catalog's own year.
+    const within=gap=>named.filter(({parsed})=>!year||!parsed.year||Math.abs(Number(parsed.year)-year)<=gap).map(({file})=>file);
+    const exact=within(0);
+    return (exact.length?exact:within(1)).sort((a,b)=>b.size-a.size)[0]||null;
   }
   return videos.sort((a,b) => b.size - a.size)[0] || null;
 }
