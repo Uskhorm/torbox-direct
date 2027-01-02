@@ -295,3 +295,14 @@ test('a public movie pack tolerates a one-year catalog difference but not a rema
   const engine=fixture(t,{index,torbox:{listOwned:async()=>[],checkCached:async()=>new Map(rows.map(row=>[row.hash,row]))}});
   assert.deepEqual(selected(engine,await engine.search('movie','tt123',base)),[1]);
 });
+
+test('playback accepts each TorBox download host and refuses lookalikes',async()=>{
+  const owned=item(1,'Example',[file(1,'Example.2024.mkv')]);
+  const play=link=>{
+    const torbox=new TorBox({apiKey:'fixture',fetchImpl:async()=>reply({success:true,data:link})});
+    torbox.ensureOwned=async()=>owned;
+    return torbox.playback(owned.hash,owned.files[0]);
+  };
+  for(const host of ['nexus-1.neur.tb-cdn.st','nexus.erth.tb-cdn.earth'])assert.equal((await play(`https://${host}/movie.mkv`)).url,`https://${host}/movie.mkv`);
+  for(const link of ['https://tb-cdn.earth.invalid/movie.mkv','https://faketb-cdn.earth/movie.mkv','http://nexus.erth.tb-cdn.earth/movie.mkv'])await assert.rejects(play(link),{code:'BAD_PLAYBACK_LINK'});
+});
